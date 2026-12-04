@@ -2,7 +2,7 @@
 /**
  * Plugin Name: ТКГ — Автопостинг новостей во ВКонтакте
  * Description: При публикации записи постит на стену сообщества ВК заголовок, описание, рубрики-хэштеги, ссылку и обложку (с конвертацией в JPEG). Защита от дублей, страница настроек, ручной тест, лог, авто-обновление с GitHub.
- * Version: 1.0.6
+ * Version: 1.0.7
  * Author: подготовлено для ТК «Грузовоз»
  * Update URI: https://github.com/vpnkurs/tkg-vk-autopost
  */
@@ -57,7 +57,7 @@ function tkg_vk_settings_page() {
         </form>
         <p>Проверить публикацию вручную (под админом): <code><?php echo esc_html(admin_url('?tkg_vk_test=ID_ЗАПИСИ')); ?></code></p>
         <p>Статус ключа: <strong><?php echo tkg_vk_token() ? 'задан' : 'не задан'; ?></strong>. ID сообщества: <strong><?php echo $gid ? (int) $gid : 'ещё не определён'; ?></strong>.</p>
-        <p>Версия плагина: <strong>1.0.6</strong>. <a href="<?php echo esc_url(admin_url('update-core.php?force-check=1')); ?>">Проверить обновление с GitHub</a></p>
+        <p>Версия плагина: <strong>1.0.7</strong>. <a href="<?php echo esc_url(admin_url('update-core.php?force-check=1')); ?>">Проверить обновление с GitHub</a></p>
     </div>
     <?php
 }
@@ -412,9 +412,11 @@ add_filter('plugins_api', function ($res, $action, $args) {
 
 add_filter('upgrader_source_selection', function ($source, $remote_source, $upgrader, $hook_extra = array()) {
     if (empty($hook_extra['plugin']) || $hook_extra['plugin'] !== plugin_basename(__FILE__)) { return $source; }
-    if (basename(untrailingslashit($source)) === 'tkg-vk-autopost') { return $source; }
+    $dest_name = dirname(plugin_basename(__FILE__));
+    if ($dest_name === '.' || $dest_name === '') { $dest_name = 'tkg-vk-autopost'; }
+    if (basename(untrailingslashit($source)) === $dest_name) { return $source; }
     global $wp_filesystem;
-    $desired = trailingslashit($remote_source) . 'tkg-vk-autopost';
+    $desired = trailingslashit($remote_source) . $dest_name;
     if ($wp_filesystem && $wp_filesystem->move(untrailingslashit($source), untrailingslashit($desired), true)) {
         return trailingslashit($desired);
     }
