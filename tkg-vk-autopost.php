@@ -2,7 +2,7 @@
 /**
  * Plugin Name: ТКГ — Автопостинг новостей во ВКонтакте
  * Description: При публикации записи постит на стену сообщества ВК заголовок, описание, рубрики-хэштеги, ссылку и обложку (с конвертацией в JPEG). Защита от дублей, страница настроек, ручной тест, лог, авто-обновление с GitHub.
- * Version: 1.0.5
+ * Version: 1.0.6
  * Author: подготовлено для ТК «Грузовоз»
  * Update URI: https://github.com/vpnkurs/tkg-vk-autopost
  */
@@ -57,7 +57,7 @@ function tkg_vk_settings_page() {
         </form>
         <p>Проверить публикацию вручную (под админом): <code><?php echo esc_html(admin_url('?tkg_vk_test=ID_ЗАПИСИ')); ?></code></p>
         <p>Статус ключа: <strong><?php echo tkg_vk_token() ? 'задан' : 'не задан'; ?></strong>. ID сообщества: <strong><?php echo $gid ? (int) $gid : 'ещё не определён'; ?></strong>.</p>
-        <p>Версия плагина: <strong>1.0.5</strong>. <a href="<?php echo esc_url(admin_url('update-core.php?force-check=1')); ?>">Проверить обновление с GitHub</a></p>
+        <p>Версия плагина: <strong>1.0.6</strong>. <a href="<?php echo esc_url(admin_url('update-core.php?force-check=1')); ?>">Проверить обновление с GitHub</a></p>
     </div>
     <?php
 }
@@ -144,13 +144,7 @@ function tkg_vk_to_jpeg($data) {
     return '';
 }
 
-function tkg_vk_upload_image($gid, $image) {
-    $r = tkg_vk_api('photos.getWallUploadServer', array('group_id' => $gid));
-    if (empty($r['response']['upload_url'])) {
-        return array('', 'upload server: ' . tkg_vk_err_text($r));
-    }
-    $upload_url = $r['response']['upload_url'];
-
+function tkg_vk_jpeg_bytes($image) {
     $data = null; $fname = 'image.jpg';
     if (@is_file($image)) {
         $data = @file_get_contents($image);
@@ -163,37 +157,92 @@ function tkg_vk_upload_image($gid, $image) {
             if ($path) { $fname = basename($path); }
         }
     }
-    if (!$data) { return array('', 'не прочитан файл обложки'); }
-
+    if (!$data) { return array('', '', 'не прочитан файл обложки'); }
     $data = tkg_vk_to_jpeg($data);
-    if (!$data) { return array('', 'не удалось конвертировать обложку в JPEG'); }
+    if (!$data) { return array('', '', 'не удалось конвертировать обложку в JPEG'); }
     $fname = preg_replace('/\.[A-Za-z0-9]+$/', '', $fname) . '.jpg';
+    return array($data, $fname, '');
+}
 
+function tkg_vk_multipart($field, $fname, $data) {
     $boundary = wp_generate_password(24, false);
     $body  = "--$boundary\r\n";
-    $body .= 'Content-Disposition: form-data; name="photo"; filename="' . $fname . '"' . "\r\n";
+    $body .= 'Content-Disposition: form-data; name="' . $field . '"; filename="' . $fname . '"' . "\r\n";
     $body .= "Content-Type: image/jpeg\r\n\r\n";
     $body .= $data . "\r\n";
     $body .= "--$boundary--\r\n";
+    return array($boundary, $body);
+}
 
+function tkg_vk_post_file($upload_url, $field, $fname, $data) {
+    list($boundary, $body) = tkg_vk_multipart($field, $fname, $data);
     $up = wp_remote_post($upload_url, array(
         'timeout' => 60,
         'headers' => array('Content-Type' => 'multipart/form-data; boundary=' . $boundary),
         'body'    => $body,
     ));
-    if (is_wp_error($up)) { return array('', $up->get_error_message()); }
+    if (is_wp_error($up)) { return array('error' => $up->get_error_message()); }
     $u = json_decode(wp_remote_retrieve_body($up), true);
-    if (empty($u['photo']) || $u['photo'] === '[]') { return array('', 'ВК не принял файл обложки'); }
+    return is_array($u) ? $u : array('error' => 'пустой ответ загрузки');
+}
 
-    $s = tkg_vk_api('photos.saveWallPhoto', array(
-        'group_id' => $gid,
-        'server'   => $u['server'],
-        'photo'    => $u['photo'],
-        'hash'     => $u['hash'],
-    ), true);
-    if (empty($s['response'][0])) { return array('', 'saveWallPhoto: ' . tkg_vk_err_text($s)); }
-    $p = $s['response'][0];
-    return array('photo' . $p['owner_id'] . '_' . $p['id'], '');
+function tkg_vk_photo_ref($p) {
+    if (empty($p['id']) || !isset($p['owner_id'])) { return ''; }
+    $ref = 'photo' . $p['owner_id'] . '_' . $p['id'];
+    if (!empty($p['access_key'])) { $ref .= '_' . $p['access_key']; }
+    return $ref;
+}
+
+function tkg_vk_save_uploaded($u, $gid, $kind) {
+    if (!empty($u['photo']) && $u['photo'] !== '[]' && isset($u['server'], $u['hash'])) {
+        $method = $kind === 'messages' ? 'photos.saveMessagesPhoto' : 'photos.saveWallPhoto';
+        $params = array('photo' => $u['photo'], 'server' => $u['server'], 'hash' => $u['hash']);
+        if ($kind !== 'messages') { $params['group_id'] = $gid; }
+        $s = tkg_vk_api($method, $params, true);
+        if (!empty($s['response'][0])) { return array(tkg_vk_photo_ref($s['response'][0]), ''); }
+        return array('', $method . ': ' . tkg_vk_err_text($s));
+    }
+    $file = isset($u['files']['file1']) ? $u['files']['file1'] : array();
+    if (!empty($file['sha']) && isset($file['secret'])) {
+        $s = tkg_vk_api('photos.saveMessagesPhoto', array(
+            'photo'  => $file['sha'] . '_' . $file['secret'],
+            'server' => isset($u['server']) ? $u['server'] : 0,
+            'hash'   => isset($u['hash']) ? $u['hash'] : '',
+        ), true);
+        if (!empty($s['response'][0])) { return array(tkg_vk_photo_ref($s['response'][0]), ''); }
+        return array('', 'saveMessagesPhoto: ' . tkg_vk_err_text($s));
+    }
+    return array('', 'ВК не принял файл обложки');
+}
+
+function tkg_vk_upload_image($gid, $image) {
+    list($data, $fname, $read_err) = tkg_vk_jpeg_bytes($image);
+    if ($read_err) { return array('', $read_err); }
+
+    $notes = array();
+    $wall = tkg_vk_api('photos.getWallUploadServer', array('group_id' => $gid));
+    if (!empty($wall['response']['upload_url'])) {
+        $u = tkg_vk_post_file($wall['response']['upload_url'], 'photo', $fname, $data);
+        list($ref, $err) = tkg_vk_save_uploaded($u, $gid, 'wall');
+        if ($ref) { return array($ref, ''); }
+        $notes[] = $err;
+    } else {
+        $notes[] = 'wall: ' . tkg_vk_err_text($wall);
+    }
+
+    $msg = tkg_vk_api('photos.getMessagesUploadServer');
+    if (empty($msg['response']['upload_url'])) {
+        $notes[] = 'messages: ' . tkg_vk_err_text($msg);
+        return array('', implode('; ', $notes));
+    }
+    $u = tkg_vk_post_file($msg['response']['upload_url'], 'photo', $fname, $data);
+    if (empty($u['photo']) && empty($u['files']['file1'])) {
+        $u = tkg_vk_post_file($msg['response']['upload_url'], 'file1', $fname, $data);
+    }
+    list($ref, $err) = tkg_vk_save_uploaded($u, $gid, 'messages');
+    if ($ref) { return array($ref, ''); }
+    $notes[] = $err;
+    return array('', implode('; ', $notes));
 }
 
 function tkg_vk_publish_post($post_id, $force = false) {
@@ -255,7 +304,6 @@ function tkg_vk_publish_post($post_id, $force = false) {
 
         $attempts = array();
         if ($att) { $attempts[] = $att; }
-        $attempts[] = $url;
         $attempts[] = '';
 
         $r = null;
@@ -264,7 +312,7 @@ function tkg_vk_publish_post($post_id, $force = false) {
             $params = array('owner_id' => '-' . $gid, 'from_group' => 1, 'message' => $message);
             if ($attachment !== '') { $params['attachments'] = $attachment; }
             $r = tkg_vk_api('wall.post', $params, true);
-            $used = $attachment === '' ? 'без вложения' : ($attachment === $url ? 'ссылкой' : 'с фото');
+            $used = $attachment === '' ? 'без вложения' : 'с фото';
             if (!empty($r['response']['post_id'])) { break; }
             $lines[] = 'попытка ' . $used . ': ' . tkg_vk_err_text($r);
         }
