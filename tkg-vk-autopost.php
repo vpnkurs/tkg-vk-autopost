@@ -2,14 +2,12 @@
 /**
  * Plugin Name: ТКГ — Автопостинг новостей во ВКонтакте
  * Description: При публикации записи постит на стену сообщества ВК заголовок, описание, рубрики-хэштеги, ссылку и обложку (с конвертацией в JPEG). Защита от дублей, страница настроек, ручной тест, лог, авто-обновление с GitHub.
- * Version: 1.0.4
+ * Version: 1.0.5
  * Author: подготовлено для ТК «Грузовоз»
  * Update URI: https://github.com/vpnkurs/tkg-vk-autopost
  */
 
 if (!defined('ABSPATH')) { exit; }
-
-/* ==================== НАСТРОЙКИ ==================== */
 
 define('TKG_VK_API_V', '5.199');
 define('TKG_VK_GH_REPO', 'vpnkurs/tkg-vk-autopost');
@@ -21,7 +19,11 @@ function tkg_vk_token() {
     return trim((string) get_option('tkg_vk_token', ''));
 }
 
-/* ==================== СТРАНИЦА НАСТРОЕК ==================== */
+add_action('plugins_loaded', function () {
+    if (is_admin() && !empty($_GET['force-check'])) {
+        delete_transient('tkg_vk_gh_release');
+    }
+});
 
 add_action('admin_menu', function () {
     add_options_page('ВК автопостинг', 'ВК автопостинг', 'manage_options', 'tkg-vk', 'tkg_vk_settings_page');
@@ -33,6 +35,7 @@ add_action('admin_init', function () {
 
 function tkg_vk_settings_page() {
     $has_const = defined('TKG_VK_TOKEN') && TKG_VK_TOKEN;
+    $gid = (int) get_option('tkg_vk_group_id');
     ?>
     <div class="wrap">
         <h1>ВК автопостинг</h1>
@@ -53,12 +56,11 @@ function tkg_vk_settings_page() {
             <?php submit_button(); ?>
         </form>
         <p>Проверить публикацию вручную (под админом): <code><?php echo esc_html(admin_url('?tkg_vk_test=ID_ЗАПИСИ')); ?></code></p>
-        <p>Статус ключа: <strong><?php echo tkg_vk_token() ? 'задан' : 'не задан'; ?></strong></p>
+        <p>Статус ключа: <strong><?php echo tkg_vk_token() ? 'задан' : 'не задан'; ?></strong>. ID сообщества: <strong><?php echo $gid ? (int) $gid : 'ещё не определён'; ?></strong>.</p>
+        <p>Версия плагина: <strong>1.0.5</strong>. <a href="<?php echo esc_url(admin_url('update-core.php?force-check=1')); ?>">Проверить обновление с GitHub</a></p>
     </div>
     <?php
 }
-
-/* ==================== ВК API ==================== */
 
 function tkg_vk_api($method, $params = array(), $use_post = false) {
     $token = tkg_vk_token();
@@ -66,13 +68,26 @@ function tkg_vk_api($method, $params = array(), $use_post = false) {
     $params['access_token'] = $token;
     $params['v'] = TKG_VK_API_V;
     $url = 'https://api.vk.com/method/' . $method;
+    $args = array('timeout' => 30);
     if ($use_post) {
         $resp = wp_remote_post($url, array('timeout' => 30, 'body' => $params));
     } else {
-        $resp = wp_remote_get(add_query_arg(array_map('urlencode', $params), $url), array('timeout' => 30));
+        $resp = wp_remote_get(add_query_arg($params, $url), $args);
     }
     if (is_wp_error($resp)) { return array('error' => $resp->get_error_message()); }
-    return json_decode(wp_remote_retrieve_body($resp), true);
+    $code = wp_remote_retrieve_response_code($resp);
+    $body = wp_remote_retrieve_body($resp);
+    $data = json_decode($body, true);
+    if (!is_array($data)) {
+        return array('error' => 'пустой или не-JSON ответ HTTP ' . $code);
+    }
+    return $data;
+}
+
+function tkg_vk_err_text($r) {
+    if (!isset($r['error'])) { return 'unknown'; }
+    if (is_array($r['error'])) { return wp_json_encode($r['error'], JSON_UNESCAPED_UNICODE); }
+    return (string) $r['error'];
 }
 
 function tkg_vk_group_id() {
@@ -87,19 +102,31 @@ function tkg_vk_group_id() {
 }
 
 function tkg_vk_to_jpeg($data) {
-    if (class_exists('Imagick')) {
-        try {
+    try {
+        if (class_exists('Imagick')) {
             $im = new Imagick();
             $im->readImageBlob($data);
-            if (strtoupper($im->getImageFormat()) === 'JPEG') { $out = $im->getImageBlob(); $im->destroy(); return $out; }
+            if (strtoupper($im->getImageFormat()) === 'JPEG') {
+                $out = $im->getImageBlob();
+                $im->clear();
+                return $out;
+            }
             $im->setImageBackgroundColor('white');
-            $im = $im->flattenImages();
+            if (method_exists($im, 'mergeImageLayers')) {
+                $flat = $im->mergeImageLayers(Imagick::LAYERMETHOD_FLATTEN);
+                if ($flat instanceof Imagick) { $im->clear(); $im = $flat; }
+            } elseif (method_exists($im, 'flattenImages')) {
+                $flat = $im->flattenImages();
+                if ($flat instanceof Imagick) { $im->clear(); $im = $flat; }
+            }
             $im->setImageFormat('jpeg');
             $im->setImageCompressionQuality(85);
             $out = $im->getImageBlob();
-            $im->destroy();
+            $im->clear();
             if ($out) { return $out; }
-        } catch (Exception $e) { /* ниже GD */ }
+        }
+    } catch (Throwable $e) {
+        /* ниже GD */
     }
     if (function_exists('imagecreatefromstring')) {
         $img = @imagecreatefromstring($data);
@@ -119,7 +146,9 @@ function tkg_vk_to_jpeg($data) {
 
 function tkg_vk_upload_image($gid, $image) {
     $r = tkg_vk_api('photos.getWallUploadServer', array('group_id' => $gid));
-    if (empty($r['response']['upload_url'])) { return ''; }
+    if (empty($r['response']['upload_url'])) {
+        return array('', 'upload server: ' . tkg_vk_err_text($r));
+    }
     $upload_url = $r['response']['upload_url'];
 
     $data = null; $fname = 'image.jpg';
@@ -134,16 +163,16 @@ function tkg_vk_upload_image($gid, $image) {
             if ($path) { $fname = basename($path); }
         }
     }
-    if (!$data) { return ''; }
+    if (!$data) { return array('', 'не прочитан файл обложки'); }
 
     $data = tkg_vk_to_jpeg($data);
-    if (!$data) { return ''; }
+    if (!$data) { return array('', 'не удалось конвертировать обложку в JPEG'); }
     $fname = preg_replace('/\.[A-Za-z0-9]+$/', '', $fname) . '.jpg';
 
     $boundary = wp_generate_password(24, false);
     $body  = "--$boundary\r\n";
     $body .= 'Content-Disposition: form-data; name="photo"; filename="' . $fname . '"' . "\r\n";
-    $body .= "Content-Type: application/octet-stream\r\n\r\n";
+    $body .= "Content-Type: image/jpeg\r\n\r\n";
     $body .= $data . "\r\n";
     $body .= "--$boundary--\r\n";
 
@@ -152,9 +181,9 @@ function tkg_vk_upload_image($gid, $image) {
         'headers' => array('Content-Type' => 'multipart/form-data; boundary=' . $boundary),
         'body'    => $body,
     ));
-    if (is_wp_error($up)) { return ''; }
+    if (is_wp_error($up)) { return array('', $up->get_error_message()); }
     $u = json_decode(wp_remote_retrieve_body($up), true);
-    if (empty($u['photo']) || $u['photo'] === '[]') { return ''; }
+    if (empty($u['photo']) || $u['photo'] === '[]') { return array('', 'ВК не принял файл обложки'); }
 
     $s = tkg_vk_api('photos.saveWallPhoto', array(
         'group_id' => $gid,
@@ -162,111 +191,132 @@ function tkg_vk_upload_image($gid, $image) {
         'photo'    => $u['photo'],
         'hash'     => $u['hash'],
     ), true);
-    if (empty($s['response'][0])) { return ''; }
+    if (empty($s['response'][0])) { return array('', 'saveWallPhoto: ' . tkg_vk_err_text($s)); }
     $p = $s['response'][0];
-    return 'photo' . $p['owner_id'] . '_' . $p['id'];
+    return array('photo' . $p['owner_id'] . '_' . $p['id'], '');
 }
 
-/* ==================== ПУБЛИКАЦИЯ ==================== */
+function tkg_vk_publish_post($post_id, $force = false) {
+    $lines = array();
+    $write = function ($text) use ($post_id, &$lines) {
+        $lines[] = $text;
+        update_post_meta($post_id, '_tkg_vk_log', implode(' | ', $lines));
+        return implode(' | ', $lines);
+    };
 
-function tkg_vk_publish_post($post_id) {
-    update_post_meta($post_id, '_tkg_vk_log', 'DEBUG: start ' . date('c') . ' posted_meta=' . (get_post_meta($post_id, '_tkg_vk_posted', true) ? 'yes' : 'no'));
+    try {
+        $posted = get_post_meta($post_id, '_tkg_vk_posted', true);
+        if ($posted && !$force) {
+            return $write('SKIP: уже опубликовано #' . $posted);
+        }
 
-    if (get_post_meta($post_id, '_tkg_vk_posted', true)) {
-        update_post_meta($post_id, '_tkg_vk_log', 'DEBUG: early return already posted');
-        return;
-    }
+        $post = get_post($post_id);
+        if (!$post || !in_array($post->post_type, tkg_vk_post_types(), true)) {
+            $type = $post ? $post->post_type : 'нет записи';
+            return $write('ERR: неподходящий тип записи (' . $type . ')');
+        }
+        if (!tkg_vk_token()) {
+            return $write('ERR: не задан ключ ВК');
+        }
 
-    $post = get_post($post_id);
-    if (!$post || !in_array($post->post_type, tkg_vk_post_types(), true)) {
-        update_post_meta($post_id, '_tkg_vk_log', 'DEBUG: wrong post type or post not found');
-        return;
-    }
+        $gid = tkg_vk_group_id();
+        if (!$gid) {
+            return $write('ERR: не удалось определить ID сообщества');
+        }
 
-    if (!tkg_vk_token()) {
-        update_post_meta($post_id, '_tkg_vk_log', 'ERR: не задан ключ ВК (настройки плагина) ' . date('c'));
-        return;
-    }
+        $title = html_entity_decode(get_the_title($post_id), ENT_QUOTES, 'UTF-8');
+        $url   = get_permalink($post_id);
+        $desc = get_post_meta($post_id, '_seopress_titles_desc', true);
+        if (!$desc) {
+            $desc = has_excerpt($post_id) ? get_the_excerpt($post_id) : wp_trim_words(wp_strip_all_tags($post->post_content), 40, '…');
+        }
+        $tags = '';
+        $cats = wp_get_post_terms($post_id, 'category', array('fields' => 'names'));
+        if (!is_wp_error($cats)) {
+            foreach ($cats as $c) {
+                $tags .= ' #' . preg_replace('/\s+/u', '', $c);
+            }
+        }
+        $message = "🚚 " . $title . "\n\n" . $desc . "\n" . trim($tags) . "\n\n" . $url;
 
-    $gid = tkg_vk_group_id();
-    if (!$gid) {
-        update_post_meta($post_id, '_tkg_vk_log', 'ERR: не удалось определить ID сообщества (проверьте ключ) ' . date('c'));
-        return;
-    }
+        $att = '';
+        $thumb = get_post_thumbnail_id($post_id);
+        if ($thumb) {
+            $img = get_attached_file($thumb);
+            if (!$img) { $img = wp_get_attachment_url($thumb); }
+            try {
+                list($att, $photo_err) = tkg_vk_upload_image($gid, $img);
+            } catch (Throwable $e) {
+                $att = '';
+                $photo_err = $e->getMessage();
+            }
+            if ($photo_err) { $lines[] = 'фото пропущено: ' . $photo_err; }
+        }
 
-    $title = html_entity_decode(get_the_title($post_id), ENT_QUOTES, 'UTF-8');
-    $url   = get_permalink($post_id);
+        $attempts = array();
+        if ($att) { $attempts[] = $att; }
+        $attempts[] = $url;
+        $attempts[] = '';
 
-    $desc = get_post_meta($post_id, '_seopress_titles_desc', true);
-    if (!$desc) {
-        $desc = has_excerpt($post_id) ? get_the_excerpt($post_id) : wp_trim_words(wp_strip_all_tags($post->post_content), 40, '…');
-    }
+        $r = null;
+        $used = '';
+        foreach ($attempts as $attachment) {
+            $params = array('owner_id' => '-' . $gid, 'from_group' => 1, 'message' => $message);
+            if ($attachment !== '') { $params['attachments'] = $attachment; }
+            $r = tkg_vk_api('wall.post', $params, true);
+            $used = $attachment === '' ? 'без вложения' : ($attachment === $url ? 'ссылкой' : 'с фото');
+            if (!empty($r['response']['post_id'])) { break; }
+            $lines[] = 'попытка ' . $used . ': ' . tkg_vk_err_text($r);
+        }
 
-    $tags = '';
-    foreach (wp_get_post_terms($post_id, 'category', array('fields' => 'names')) as $c) {
-        $tags .= ' #' . preg_replace('/\s+/u', '', $c);
-    }
-
-    $message = "🚚 " . $title . "\n\n" . $desc . "\n" . trim($tags) . "\n\n" . $url;
-
-    $att = '';
-    $thumb = get_post_thumbnail_id($post_id);
-    if ($thumb) {
-        $img = get_attached_file($thumb);
-        if (!$img) { $img = wp_get_attachment_url($thumb); }
-        $att = tkg_vk_upload_image($gid, $img);
-    }
-
-    $params = array('owner_id' => '-' . $gid, 'from_group' => 1, 'message' => $message);
-    $params['attachments'] = $att ? $att : $url;
-
-    $r = tkg_vk_api('wall.post', $params, true);
-
-    if (!empty($r['response']['post_id'])) {
-        update_post_meta($post_id, '_tkg_vk_posted', (int) $r['response']['post_id']);
-        update_post_meta($post_id, '_tkg_vk_log', 'OK #' . $r['response']['post_id'] . ($att ? ' (с фото)' : ' (ссылкой)') . ' ' . date('c'));
-    } else {
-        $err = isset($r['error']) ? (is_array($r['error']) ? wp_json_encode($r['error'], JSON_UNESCAPED_UNICODE) : $r['error']) : 'unknown';
-        update_post_meta($post_id, '_tkg_vk_log', 'ERR: ' . $err . ' ' . date('c'));
+        if (!empty($r['response']['post_id'])) {
+            update_post_meta($post_id, '_tkg_vk_posted', (int) $r['response']['post_id']);
+            return $write('OK #' . $r['response']['post_id'] . ' (' . $used . ') ' . gmdate('c'));
+        }
+        return $write('ERR: ' . tkg_vk_err_text($r));
+    } catch (Throwable $e) {
+        return $write('EX: ' . $e->getMessage());
     }
 }
 
 add_action('transition_post_status', function ($new, $old, $post) {
-    if ($new === 'publish' && $old !== 'publish') {
+    if ($new === 'publish' && $old !== 'publish' && $post instanceof WP_Post) {
         tkg_vk_publish_post($post->ID);
     }
 }, 10, 3);
 
-// Ручной тест/повтор: /wp-admin/?tkg_vk_test=ID_ЗАПИСИ
 add_action('admin_init', function () {
-    if (current_user_can('manage_options') && isset($_GET['tkg_vk_test'])) {
-        $pid = intval($_GET['tkg_vk_test']);
-        delete_post_meta($pid, '_tkg_vk_posted');
-        tkg_vk_publish_post($pid);
-        wp_die('VK автопостинг — результат для записи ' . $pid . ': ' . esc_html(get_post_meta($pid, '_tkg_vk_log', true)));
-    }
+    if (!current_user_can('manage_options') || !isset($_GET['tkg_vk_test'])) { return; }
+    $pid = intval($_GET['tkg_vk_test']);
+    delete_post_meta($pid, '_tkg_vk_posted');
+    wp_cache_delete($pid, 'post_meta');
+    $log = tkg_vk_publish_post($pid, true);
+    wp_die('VK автопостинг — результат для записи ' . $pid . ': ' . esc_html($log));
 });
 
-/* ==================== АВТО-ОБНОВЛЕНИЕ С GITHUB RELEASES ==================== */
-
 function tkg_vk_gh_latest_release() {
-    $cache = get_transient('tkg_vk_gh_release');
-    if ($cache !== false) { return $cache ?: null; }
+    $force = is_admin() && !empty($_GET['force-check']);
+    if (!$force) {
+        $cache = get_transient('tkg_vk_gh_release');
+        if (is_array($cache) && !empty($cache['version'])) { return $cache; }
+    }
     $url = 'https://api.github.com/repos/' . TKG_VK_GH_REPO . '/releases/latest';
     $r = wp_remote_get($url, array('timeout' => 15, 'headers' => array(
         'Accept' => 'application/vnd.github+json',
         'User-Agent' => 'tkg-vk-autopost',
     )));
     if (is_wp_error($r) || wp_remote_retrieve_response_code($r) !== 200) {
-        set_transient('tkg_vk_gh_release', '', 6 * HOUR_IN_SECONDS);
         return null;
     }
     $d = json_decode(wp_remote_retrieve_body($r), true);
-    if (empty($d['tag_name'])) { set_transient('tkg_vk_gh_release', '', 6 * HOUR_IN_SECONDS); return null; }
+    if (empty($d['tag_name'])) { return null; }
     $zip = isset($d['zipball_url']) ? $d['zipball_url'] : '';
     if (!empty($d['assets'])) {
         foreach ($d['assets'] as $a) {
-            if (isset($a['name']) && substr($a['name'], -4) === '.zip') { $zip = $a['browser_download_url']; break; }
+            if (!empty($a['name']) && substr($a['name'], -4) === '.zip' && !empty($a['browser_download_url'])) {
+                $zip = $a['browser_download_url'];
+                break;
+            }
         }
     }
     $out = array(
@@ -275,12 +325,12 @@ function tkg_vk_gh_latest_release() {
         'html_url' => isset($d['html_url']) ? $d['html_url'] : '',
         'notes'    => isset($d['body']) ? $d['body'] : '',
     );
-    set_transient('tkg_vk_gh_release', $out, 6 * HOUR_IN_SECONDS);
+    set_transient('tkg_vk_gh_release', $out, 15 * MINUTE_IN_SECONDS);
     return $out;
 }
 
 add_filter('pre_set_site_transient_update_plugins', function ($transient) {
-    if (empty($transient->checked)) { return $transient; }
+    if (!is_object($transient) || empty($transient->checked)) { return $transient; }
     $slug = plugin_basename(__FILE__);
     $current = isset($transient->checked[$slug]) ? $transient->checked[$slug] : '0';
     $rel = tkg_vk_gh_latest_release();
@@ -291,6 +341,7 @@ add_filter('pre_set_site_transient_update_plugins', function ($transient) {
             'new_version' => $rel['version'],
             'url'         => $rel['html_url'],
             'package'     => $rel['zip'],
+            'tested'      => '7.1',
         );
     }
     return $transient;
