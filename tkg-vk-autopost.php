@@ -2,7 +2,7 @@
 /**
  * Plugin Name: ТКГ — Автопостинг новостей во ВКонтакте
  * Description: При публикации записи постит на стену сообщества ВК заголовок, описание, рубрики-хэштеги, ссылку и обложку (с конвертацией в JPEG). Защита от дублей, страница настроек, ручной тест, лог, авто-обновление с GitHub.
- * Version: 1.0.7
+ * Version: 1.0.8
  * Author: подготовлено для ТК «Грузовоз»
  * Update URI: https://github.com/vpnkurs/tkg-vk-autopost
  */
@@ -57,7 +57,7 @@ function tkg_vk_settings_page() {
         </form>
         <p>Проверить публикацию вручную (под админом): <code><?php echo esc_html(admin_url('?tkg_vk_test=ID_ЗАПИСИ')); ?></code></p>
         <p>Статус ключа: <strong><?php echo tkg_vk_token() ? 'задан' : 'не задан'; ?></strong>. ID сообщества: <strong><?php echo $gid ? (int) $gid : 'ещё не определён'; ?></strong>.</p>
-        <p>Версия плагина: <strong>1.0.7</strong>. <a href="<?php echo esc_url(admin_url('update-core.php?force-check=1')); ?>">Проверить обновление с GitHub</a></p>
+        <p>Версия плагина: <strong>1.0.8</strong>. <a href="<?php echo esc_url(admin_url('update-core.php?force-check=1')); ?>">Проверить обновление с GitHub</a></p>
     </div>
     <?php
 }
@@ -344,6 +344,7 @@ add_action('admin_init', function () {
 
 function tkg_vk_gh_latest_release() {
     $force = is_admin() && !empty($_GET['force-check']);
+    if ($force) { delete_transient('tkg_vk_gh_release'); }
     if (!$force) {
         $cache = get_transient('tkg_vk_gh_release');
         if (is_array($cache) && !empty($cache['version'])) { return $cache; }
@@ -373,27 +374,52 @@ function tkg_vk_gh_latest_release() {
         'html_url' => isset($d['html_url']) ? $d['html_url'] : '',
         'notes'    => isset($d['body']) ? $d['body'] : '',
     );
-    set_transient('tkg_vk_gh_release', $out, 15 * MINUTE_IN_SECONDS);
+    set_transient('tkg_vk_gh_release', $out, 2 * MINUTE_IN_SECONDS);
     return $out;
 }
 
-add_filter('pre_set_site_transient_update_plugins', function ($transient) {
-    if (!is_object($transient) || empty($transient->checked)) { return $transient; }
-    $slug = plugin_basename(__FILE__);
-    $current = isset($transient->checked[$slug]) ? $transient->checked[$slug] : '0';
+function tkg_vk_update_payload($file, $rel) {
+    return array(
+        'id'          => 'https://github.com/vpnkurs/tkg-vk-autopost',
+        'slug'        => dirname($file),
+        'plugin'      => $file,
+        'version'     => $rel['version'],
+        'new_version' => $rel['version'],
+        'url'         => $rel['html_url'],
+        'package'     => $rel['zip'],
+        'tested'      => '7.1',
+    );
+}
+
+function tkg_vk_inject_update($transient) {
+    if (!is_object($transient)) { return $transient; }
+    if (!isset($transient->response) || !is_array($transient->response)) { $transient->response = array(); }
+    $file = plugin_basename(__FILE__);
+    $current = '0';
+    if (isset($transient->checked[$file])) {
+        $current = $transient->checked[$file];
+    } elseif (function_exists('get_plugin_data')) {
+        $data = get_plugin_data(__FILE__, false, false);
+        if (!empty($data['Version'])) { $current = $data['Version']; }
+    }
     $rel = tkg_vk_gh_latest_release();
     if ($rel && !empty($rel['zip']) && version_compare($rel['version'], $current, '>')) {
-        $transient->response[$slug] = (object) array(
-            'slug'        => dirname($slug),
-            'plugin'      => $slug,
-            'new_version' => $rel['version'],
-            'url'         => $rel['html_url'],
-            'package'     => $rel['zip'],
-            'tested'      => '7.1',
-        );
+        $transient->response[$file] = (object) tkg_vk_update_payload($file, $rel);
     }
     return $transient;
-});
+}
+
+add_filter('update_plugins_github.com', function ($update, $plugin_data, $plugin_file) {
+    if ($plugin_file !== plugin_basename(__FILE__)) { return $update; }
+    $rel = tkg_vk_gh_latest_release();
+    if (!$rel || empty($rel['zip']) || version_compare($rel['version'], $plugin_data['Version'], '<=')) {
+        return $update;
+    }
+    return tkg_vk_update_payload($plugin_file, $rel);
+}, 10, 3);
+
+add_filter('pre_set_site_transient_update_plugins', 'tkg_vk_inject_update');
+add_filter('site_transient_update_plugins', 'tkg_vk_inject_update');
 
 add_filter('plugins_api', function ($res, $action, $args) {
     if ($action !== 'plugin_information' || empty($args->slug) || $args->slug !== dirname(plugin_basename(__FILE__))) { return $res; }
