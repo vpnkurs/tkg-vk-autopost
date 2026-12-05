@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: ТКГ — Автопостинг новостей во ВКонтакте
- * Description: При публикации записи постит на стену сообщества ВК заголовок, описание, рубрики-хэштеги, ссылку и обложку (с конвертацией в JPEG). Защита от дублей, страница настроек, ручной тест, лог, авто-обновление с GitHub.
- * Version: 1.0.8
+ * Description: При публикации записи постит на стену сообщества ВК заголовок, описание, рубрики-хэштеги, ссылку и обязательную обложку. Защита от дублей, страница настроек, журнал, обновление с GitHub.
+ * Version: 1.0.9
  * Author: подготовлено для ТК «Грузовоз»
  * Update URI: https://github.com/vpnkurs/tkg-vk-autopost
  */
@@ -55,9 +55,8 @@ function tkg_vk_settings_page() {
             </table>
             <?php submit_button(); ?>
         </form>
-        <p>Проверить публикацию вручную (под админом): <code><?php echo esc_html(admin_url('?tkg_vk_test=ID_ЗАПИСИ')); ?></code></p>
         <p>Статус ключа: <strong><?php echo tkg_vk_token() ? 'задан' : 'не задан'; ?></strong>. ID сообщества: <strong><?php echo $gid ? (int) $gid : 'ещё не определён'; ?></strong>.</p>
-        <p>Версия плагина: <strong>1.0.8</strong>. <a href="<?php echo esc_url(admin_url('update-core.php?force-check=1')); ?>">Проверить обновление с GitHub</a></p>
+        <p>Версия плагина: <strong>1.0.9</strong>. <a href="<?php echo esc_url(admin_url('update-core.php?force-check=1')); ?>">Проверить обновление с GitHub</a></p>
     </div>
     <?php
 }
@@ -245,7 +244,7 @@ function tkg_vk_upload_image($gid, $image) {
     return array('', implode('; ', $notes));
 }
 
-function tkg_vk_publish_post($post_id, $force = false) {
+function tkg_vk_publish_post($post_id) {
     $lines = array();
     $write = function ($text) use ($post_id, &$lines) {
         $lines[] = $text;
@@ -255,7 +254,7 @@ function tkg_vk_publish_post($post_id, $force = false) {
 
     try {
         $posted = get_post_meta($post_id, '_tkg_vk_posted', true);
-        if ($posted && !$force) {
+        if ($posted) {
             return $write('SKIP: уже опубликовано #' . $posted);
         }
 
@@ -288,40 +287,38 @@ function tkg_vk_publish_post($post_id, $force = false) {
         }
         $message = "🚚 " . $title . "\n\n" . $desc . "\n" . trim($tags) . "\n\n" . $url;
 
-        $att = '';
         $thumb = get_post_thumbnail_id($post_id);
-        if ($thumb) {
-            $img = get_attached_file($thumb);
-            if (!$img) { $img = wp_get_attachment_url($thumb); }
-            try {
-                list($att, $photo_err) = tkg_vk_upload_image($gid, $img);
-            } catch (Throwable $e) {
-                $att = '';
-                $photo_err = $e->getMessage();
-            }
-            if ($photo_err) { $lines[] = 'фото пропущено: ' . $photo_err; }
+        if (!$thumb) {
+            return $write('BLOCKED: основная обложка не назначена');
         }
 
-        $attempts = array();
-        if ($att) { $attempts[] = $att; }
-        $attempts[] = '';
-
-        $r = null;
-        $used = '';
-        foreach ($attempts as $attachment) {
-            $params = array('owner_id' => '-' . $gid, 'from_group' => 1, 'message' => $message);
-            if ($attachment !== '') { $params['attachments'] = $attachment; }
-            $r = tkg_vk_api('wall.post', $params, true);
-            $used = $attachment === '' ? 'без вложения' : 'с фото';
-            if (!empty($r['response']['post_id'])) { break; }
-            $lines[] = 'попытка ' . $used . ': ' . tkg_vk_err_text($r);
+        $image = get_attached_file($thumb);
+        if (!$image) {
+            $image = wp_get_attachment_url($thumb);
+        }
+        if (!$image) {
+            return $write('BLOCKED: файл основной обложки недоступен');
         }
 
-        if (!empty($r['response']['post_id'])) {
-            update_post_meta($post_id, '_tkg_vk_posted', (int) $r['response']['post_id']);
-            return $write('OK #' . $r['response']['post_id'] . ' (' . $used . ') ' . gmdate('c'));
+        list($attachment, $photo_error) = tkg_vk_upload_image($gid, $image);
+        if (!$attachment) {
+            return $write('BLOCKED: не удалось подготовить фото: ' . $photo_error);
         }
-        return $write('ERR: ' . tkg_vk_err_text($r));
+
+        $params = array(
+            'owner_id' => '-' . $gid,
+            'from_group' => 1,
+            'message' => $message,
+            'attachments' => $attachment,
+        );
+        $response = tkg_vk_api('wall.post', $params, true);
+        if (!empty($response['response']['post_id'])) {
+            $external_id = (int) $response['response']['post_id'];
+            update_post_meta($post_id, '_tkg_vk_posted', $external_id);
+            return $write('OK #' . $external_id . ' (с фото) ' . gmdate('c'));
+        }
+
+        return $write('ERR: ' . tkg_vk_err_text($response));
     } catch (Throwable $e) {
         return $write('EX: ' . $e->getMessage());
     }
@@ -332,15 +329,6 @@ add_action('transition_post_status', function ($new, $old, $post) {
         tkg_vk_publish_post($post->ID);
     }
 }, 10, 3);
-
-add_action('admin_init', function () {
-    if (!current_user_can('manage_options') || !isset($_GET['tkg_vk_test'])) { return; }
-    $pid = intval($_GET['tkg_vk_test']);
-    delete_post_meta($pid, '_tkg_vk_posted');
-    wp_cache_delete($pid, 'post_meta');
-    $log = tkg_vk_publish_post($pid, true);
-    wp_die('VK автопостинг — результат для записи ' . $pid . ': ' . esc_html($log));
-});
 
 function tkg_vk_gh_latest_release() {
     $force = is_admin() && !empty($_GET['force-check']);
