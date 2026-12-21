@@ -2,14 +2,14 @@
 /**
  * Plugin Name: ТКГ — Автопостинг новостей во ВКонтакте
  * Description: При публикации записи постит на стену сообщества ВК заголовок, описание, рубрики-хэштеги, ссылку и обложку. Авторизация через VK ID (OAuth 2.1 + PKCE) с автоматическим продлением токена, защита от дублей, журнал, обновление с GitHub.
- * Version: 1.0.13
+ * Version: 1.0.14
  * Author: подготовлено для ТК «Грузовоз»
  * Update URI: https://github.com/vpnkurs/tkg-vk-autopost
  */
 
 if (!defined('ABSPATH')) { exit; }
 
-define('TKG_VK_VERSION', '1.0.13');
+define('TKG_VK_VERSION', '1.0.14');
 define('TKG_VK_API_V', '5.199');
 define('TKG_VK_GH_REPO', 'vpnkurs/tkg-vk-autopost');
 define('TKG_VK_ID_AUTH_URL', 'https://id.vk.com/authorize');
@@ -204,6 +204,14 @@ function tkg_vk_consume_oauth_code($code_in, $state_in, $device_id) {
     wp_safe_redirect(admin_url('options-general.php?page=tkg-vk&tkg_vk_msg=connected'));
     exit;
 }
+
+add_filter('rest_authentication_errors', function ($result) {
+    $uri = isset($_SERVER['REQUEST_URI']) ? (string) $_SERVER['REQUEST_URI'] : '';
+    if (strpos($uri, '/tkg-vk/v1/callback') === false) {
+        return $result;
+    }
+    return true;
+}, 20);
 
 add_action('rest_api_init', function () {
     register_rest_route('tkg-vk/v1', '/callback', array(
