@@ -2,7 +2,7 @@
 /**
  * Plugin Name: ТКГ — Автопостинг новостей во ВКонтакте
  * Description: При публикации записи постит на стену сообщества ВК заголовок, описание, рубрики-хэштеги, ссылку и обязательную обложку. Защита от дублей, страница настроек, журнал, обновление с GitHub.
- * Version: 1.0.9
+ * Version: 1.0.10-rc1
  * Author: подготовлено для ТК «Грузовоз»
  * Update URI: https://github.com/vpnkurs/tkg-vk-autopost
  */
@@ -56,7 +56,7 @@ function tkg_vk_settings_page() {
             <?php submit_button(); ?>
         </form>
         <p>Статус ключа: <strong><?php echo tkg_vk_token() ? 'задан' : 'не задан'; ?></strong>. ID сообщества: <strong><?php echo $gid ? (int) $gid : 'ещё не определён'; ?></strong>.</p>
-        <p>Версия плагина: <strong>1.0.9</strong>. <a href="<?php echo esc_url(admin_url('update-core.php?force-check=1')); ?>">Проверить обновление с GitHub</a></p>
+        <p>Версия плагина: <strong>1.0.10-rc1</strong>. <a href="<?php echo esc_url(admin_url('update-core.php?force-check=1')); ?>">Проверить обновление с GitHub</a></p>
     </div>
     <?php
 }
@@ -73,30 +73,32 @@ function tkg_vk_api($method, $params = array(), $use_post = false) {
     } else {
         $resp = wp_remote_get(add_query_arg($params, $url), $args);
     }
-    if (is_wp_error($resp)) { return array('error' => $resp->get_error_message()); }
+    if (is_wp_error($resp)) { return array('error' => 'transport_error'); }
     $code = wp_remote_retrieve_response_code($resp);
     $body = wp_remote_retrieve_body($resp);
     $data = json_decode($body, true);
-    if (!is_array($data)) {
-        return array('error' => 'пустой или не-JSON ответ HTTP ' . $code);
+    if ($code !== 200 || !is_array($data)) {
+        return array('error' => 'http_or_invalid_json', 'http_status' => (int) $code);
     }
     return $data;
 }
 
 function tkg_vk_err_text($r) {
     if (!isset($r['error'])) { return 'unknown'; }
-    if (is_array($r['error'])) { return wp_json_encode($r['error'], JSON_UNESCAPED_UNICODE); }
-    return (string) $r['error'];
+    if (is_array($r['error'])) { return 'VK error code ' . (int) ($r['error']['error_code'] ?? 0); }
+    return isset($r['http_status']) ? 'HTTP ' . (int) $r['http_status'] . ' / invalid JSON' : 'transport_or_configuration_error';
 }
 
 function tkg_vk_group_id() {
     $cached = (int) get_option('tkg_vk_group_id');
-    if ($cached) { return $cached; }
+    $fingerprint = hash('sha256', tkg_vk_token());
+    if ($cached && hash_equals((string) get_option('tkg_vk_group_token_hash', ''), $fingerprint)) { return $cached; }
     $r = tkg_vk_api('groups.getById');
     $gid = 0;
     if (isset($r['response']['groups'][0]['id'])) { $gid = (int) $r['response']['groups'][0]['id']; }
     elseif (isset($r['response'][0]['id'])) { $gid = (int) $r['response'][0]['id']; }
-    if ($gid) { update_option('tkg_vk_group_id', $gid); }
+    if ($cached && $gid !== $cached) { return 0; } // Destination changes require explicit review.
+    if ($gid) { update_option('tkg_vk_group_id', $gid); update_option('tkg_vk_group_token_hash', $fingerprint, false); }
     return $gid;
 }
 
@@ -180,7 +182,7 @@ function tkg_vk_post_file($upload_url, $field, $fname, $data) {
         'headers' => array('Content-Type' => 'multipart/form-data; boundary=' . $boundary),
         'body'    => $body,
     ));
-    if (is_wp_error($up)) { return array('error' => $up->get_error_message()); }
+    if (is_wp_error($up)) { return array('error' => 'upload_transport_error'); }
     $u = json_decode(wp_remote_retrieve_body($up), true);
     return is_array($u) ? $u : array('error' => 'пустой ответ загрузки');
 }
@@ -244,7 +246,44 @@ function tkg_vk_upload_image($gid, $image) {
     return array('', implode('; ', $notes));
 }
 
-function tkg_vk_publish_post($post_id) {
+// Durable per-site reservation. No automatic release after wall.post: an
+// interrupted request may already have reached VK. Read via SQL to avoid cache races.
+function tkg_vk_gate_name($post_id) { return 'tkg_vk_wall_gate_' . (int) $post_id; }
+function tkg_vk_gate_status($post_id) {
+    global $wpdb;
+    return $wpdb->get_var($wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", tkg_vk_gate_name($post_id)));
+}
+function tkg_vk_claim_wall($post_id) {
+    global $wpdb;
+    return 1 === $wpdb->query($wpdb->prepare(
+        "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, %s)",
+        tkg_vk_gate_name($post_id), 'IN_FLIGHT:' . gmdate('c'), 'no'
+    ));
+}
+function tkg_vk_set_gate($post_id, $status) {
+    global $wpdb;
+    return $wpdb->update($wpdb->options, array('option_value' => $status),
+        array('option_name' => tkg_vk_gate_name($post_id)), array('%s'), array('%s'));
+}
+function tkg_vk_enqueue($post_id, $attempt, $delay) {
+    $args = array((int) $post_id, (int) $attempt);
+    if (wp_next_scheduled('tkg_vk_delivery_v110', $args)) { return true; }
+    return true === wp_schedule_single_event(time() + $delay, 'tkg_vk_delivery_v110', $args, true);
+}
+function tkg_vk_retry($post_id, $attempt, $reason) {
+    if ($attempt >= 2) { return 'FAILED_PREFLIGHT: ' . $reason; }
+    $delay = $attempt === 0 ? 900 : 3600;
+    return tkg_vk_enqueue($post_id, $attempt + 1, $delay)
+        ? 'RETRY_PRE_FLIGHT: ' . $reason . ' attempt=' . ($attempt + 2)
+        : 'FAILED_QUEUE: ' . $reason;
+}
+
+function tkg_vk_publish_post($post_id, $attempt = 0) {
+    $post_id = (int) $post_id;
+    $attempt = (int) $attempt;
+    if ($post_id <= 0 || $attempt < 0 || $attempt > 2) { return "INVALID"; }
+    if (tkg_vk_gate_status($post_id)) { return "SKIP: wall request already reserved"; }
+    $reserved = false;
     $lines = array();
     $write = function ($text) use ($post_id, &$lines) {
         $lines[] = $text;
@@ -259,7 +298,7 @@ function tkg_vk_publish_post($post_id) {
         }
 
         $post = get_post($post_id);
-        if (!$post || !in_array($post->post_type, tkg_vk_post_types(), true)) {
+        if (!$post || $post->post_status !== 'publish' || !in_array($post->post_type, tkg_vk_post_types(), true)) {
             $type = $post ? $post->post_type : 'нет записи';
             return $write('ERR: неподходящий тип записи (' . $type . ')');
         }
@@ -289,7 +328,7 @@ function tkg_vk_publish_post($post_id) {
 
         $thumb = get_post_thumbnail_id($post_id);
         if (!$thumb) {
-            return $write('BLOCKED: основная обложка не назначена');
+            return $write(tkg_vk_retry($post_id, $attempt, 'cover_missing'));
         }
 
         $image = get_attached_file($thumb);
@@ -297,12 +336,12 @@ function tkg_vk_publish_post($post_id) {
             $image = wp_get_attachment_url($thumb);
         }
         if (!$image) {
-            return $write('BLOCKED: файл основной обложки недоступен');
+            return $write(tkg_vk_retry($post_id, $attempt, 'cover_unavailable'));
         }
 
         list($attachment, $photo_error) = tkg_vk_upload_image($gid, $image);
         if (!$attachment) {
-            return $write('BLOCKED: не удалось подготовить фото: ' . $photo_error);
+            return $write(tkg_vk_retry($post_id, $attempt, 'photo_preparation_failed: ' . $photo_error));
         }
 
         $params = array(
@@ -311,22 +350,37 @@ function tkg_vk_publish_post($post_id) {
             'message' => $message,
             'attachments' => $attachment,
         );
+        // Recheck immediately before the only externally visible operation.
+        if (get_post_status($post_id) !== 'publish' || get_post_meta($post_id, '_tkg_vk_posted', true)) { return 'SKIP'; }
+        if (!tkg_vk_claim_wall($post_id)) { return 'SKIP: reservation exists or DB error'; }
+        $reserved = true;
+        $write('IN_FLIGHT: wall.post');
         $response = tkg_vk_api('wall.post', $params, true);
-        if (!empty($response['response']['post_id'])) {
+        if (!empty($response['response']['post_id']) && (int) $response['response']['post_id'] > 0) {
             $external_id = (int) $response['response']['post_id'];
             update_post_meta($post_id, '_tkg_vk_posted', $external_id);
+            tkg_vk_set_gate($post_id, 'SENT:' . $gid . ':' . $external_id);
             return $write('OK #' . $external_id . ' (с фото) ' . gmdate('c'));
         }
 
-        return $write('ERR: ' . tkg_vk_err_text($response));
+        tkg_vk_set_gate($post_id, 'REVIEW_REQUIRED');
+        return $write('REVIEW_REQUIRED: ' . tkg_vk_err_text($response));
     } catch (Throwable $e) {
-        return $write('EX: ' . $e->getMessage());
+        if ($reserved) {
+            tkg_vk_set_gate($post_id, 'REVIEW_REQUIRED');
+            return $write('REVIEW_REQUIRED: exception after reservation');
+        }
+        return $write(tkg_vk_retry($post_id, $attempt, 'preflight_exception'));
     }
 }
 
+add_action('tkg_vk_delivery_v110', 'tkg_vk_publish_post', 10, 2);
 add_action('transition_post_status', function ($new, $old, $post) {
-    if ($new === 'publish' && $old !== 'publish' && $post instanceof WP_Post) {
-        tkg_vk_publish_post($post->ID);
+    if ($new === 'publish' && $old !== 'publish' && $post instanceof WP_Post
+        && in_array($post->post_type, tkg_vk_post_types(), true)
+        && !get_post_meta($post->ID, '_tkg_vk_posted', true) && !tkg_vk_gate_status($post->ID)) {
+        $queued = tkg_vk_enqueue($post->ID, 0, 60);
+        update_post_meta($post->ID, '_tkg_vk_log', $queued ? 'QUEUED: VK delivery' : 'FAILED_QUEUE: initial event');
     }
 }, 10, 3);
 
@@ -436,3 +490,4 @@ add_filter('upgrader_source_selection', function ($source, $remote_source, $upgr
     }
     return $source;
 }, 10, 4);
+
