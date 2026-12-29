@@ -42,6 +42,7 @@ function tkg_vk_capture_grants($data, $interactive) {
 
 function tkg_vk_forget_check() {
     delete_option('tkg_vk_diagnostics');
+    delete_option('tkg_vk_group_probe');
 }
 foreach (array('tkg_vk_client_id', 'tkg_vk_group_id', 'tkg_vk_token', 'tkg_vk_scope') as $option) {
     add_action('update_option_' . $option, 'tkg_vk_forget_check', 10, 0);
@@ -71,6 +72,31 @@ function tkg_vk_check_access() {
     return $check;
 }
 
+function tkg_vk_probe_group($key) {
+    $gid = tkg_vk_group_id();
+    if (!$gid || !is_string($key) || !preg_match('/^[a-zA-Z0-9._=-]{20,1024}$/D', $key)) {
+        return false;
+    }
+    $result = tkg_vk_api('groups.getTokenPermissions', array(), true, false, $key);
+    $mask = $result['response']['mask'] ?? null;
+    $valid = is_int($mask) && $mask >= 0;
+    $rights = array();
+    foreach ((array) ($result['response']['permissions'] ?? array()) as $item) {
+        $name = $item['name'] ?? '';
+        if (in_array($name, array('wall', 'photos'), true)) {
+            $rights[] = $name . '=' . (isset($item['setting']) ? (int) $item['setting'] : '?');
+        }
+    }
+    $probe = $valid ? tkg_vk_api('photos.getWallUploadServer', array('group_id' => $gid), true, false, $key) : array();
+    $report = array(
+        'gid' => $gid, 'time' => time(),
+        'rights' => $valid ? 'маска ' . $mask . ' · ' . ($rights ? implode(', ', $rights) : 'wall и photos не указаны') : tkg_vk_err_text($result),
+        'upload' => !$valid ? 'пропущено' : (!empty($probe['response']['upload_url']) ? 'адрес загрузки получен' : tkg_vk_err_text($probe)),
+    );
+    update_option('tkg_vk_group_probe', $report, false);
+    return $report;
+}
+
 function tkg_vk_admin_form($operation, $id, $title) {
     ?>
     <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" style="display:inline-block">
@@ -78,6 +104,11 @@ function tkg_vk_admin_form($operation, $id, $title) {
         <input type="hidden" name="action" value="tkg_vk_operation" />
         <input type="hidden" name="operation" value="<?php echo esc_attr($operation); ?>" />
         <input type="hidden" name="post_id" value="<?php echo (int) $id; ?>" />
+        <?php if ($operation === 'group_probe' && !defined('TKG_VK_COMMUNITY_TOKEN')) : ?>
+            <label>Одноразовый ключ сообщества
+                <input name="tkg_probe_key" type="password" autocomplete="off" required maxlength="1024" />
+            </label>
+        <?php endif; ?>
         <button type="submit" class="button"><?php echo esc_html($title); ?></button>
     </form>
     <?php
@@ -88,7 +119,13 @@ add_action('admin_post_tkg_vk_operation', function () {
     $operation = sanitize_key($_POST['operation'] ?? '');
     $id = absint($_POST['post_id'] ?? 0);
     check_admin_referer('tkg_vk_' . $operation . '_' . $id);
-    if ($operation === 'check') {
+    if ($operation === 'group_probe') {
+        if (!is_ssl()) { wp_die('Требуется HTTPS'); }
+        $key = defined('TKG_VK_COMMUNITY_TOKEN') ? TKG_VK_COMMUNITY_TOKEN : ($_POST['tkg_probe_key'] ?? '');
+        unset($_POST['tkg_probe_key'], $_REQUEST['tkg_probe_key']);
+        if (!tkg_vk_probe_group(is_string($key) ? trim($key) : '')) { wp_die('Проверьте ключ и ID сообщества'); }
+        $anchor = 'tkg-vk-access';
+    } elseif ($operation === 'check') {
         tkg_vk_check_access();
         $anchor = 'tkg-vk-access';
     } elseif ($id && in_array($operation, array('retry', 'verify'), true)) {
@@ -114,7 +151,17 @@ function tkg_vk_render_diagnostics() {
     }
     $mask = $check['mask'] ?? null;
     ?>
-    <h2 id="tkg-vk-access">Права действующего ключа</h2>
+    <h2 id="tkg-vk-access">Диагностика двух ключей</h2>
+    <h3>Ключ сообщества</h3>
+    <p>Плагин не сохраняет введённый ключ и не меняет VK ID. Проверяются только права и получение адреса загрузки. Успех не подтверждает право публикации.</p>
+    <?php if (is_ssl()) { tkg_vk_admin_form('group_probe', 0, 'Проверить ключ сообщества'); } ?>
+    <?php $group = get_option('tkg_vk_group_probe', array());
+    if (isset($group['gid']) && $group['gid'] === tkg_vk_group_id()) : ?>
+        <p>Последняя проверка для <?php echo (int) $group['gid']; ?> · <?php echo esc_html(wp_date('d.m.Y H:i:s', $group['time'])); ?></p>
+        <p>groups.getTokenPermissions — <?php echo esc_html($group['rights']); ?></p>
+        <p>photos.getWallUploadServer — <?php echo esc_html($group['upload']); ?></p>
+    <?php endif; ?>
+    <h3>Действующий ключ публикации (VK ID или вручную заданный ключ)</h3>
     <p>Проверка запрашивает права и адрес загрузки фото для сообщества. Файлы и записи при проверке не отправляются.</p>
     <?php tkg_vk_admin_form('check', 0, 'Проверить права и загрузку фото'); ?>
     <?php if ($check) : ?>

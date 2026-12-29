@@ -2,14 +2,14 @@
 /**
  * Plugin Name: ТКГ — Автопостинг новостей во ВКонтакте
  * Description: При публикации записи постит на стену сообщества ВК заголовок, описание, рубрики-хэштеги, ссылку и обложку. Авторизация через VK ID (OAuth 2.1 + PKCE) с автоматическим продлением токена, защита от дублей, журнал, обновление с GitHub.
- * Version: 1.0.15
+ * Version: 1.0.16
  * Author: подготовлено для ТК «Грузовоз»
  * Update URI: https://github.com/vpnkurs/tkg-vk-autopost
  */
 
 if (!defined('ABSPATH')) { exit; }
 
-define('TKG_VK_VERSION', '1.0.15');
+define('TKG_VK_VERSION', '1.0.16');
 define('TKG_VK_API_V', '5.199');
 define('TKG_VK_GH_REPO', 'vpnkurs/tkg-vk-autopost');
 define('TKG_VK_ID_AUTH_URL', 'https://id.vk.com/authorize');
@@ -444,8 +444,11 @@ function tkg_vk_settings_page() {
 }
 
 // The third argument remains for callers from earlier releases. All methods use POST.
-function tkg_vk_api($method, $params = array(), $use_post = true, $retried = false) {
-    $token = tkg_vk_token();
+function tkg_vk_api($method, $params = array(), $use_post = true, $retried = false, $probe_key = null) {
+    if ($probe_key !== null && !in_array($method, array('groups.getTokenPermissions', 'photos.getWallUploadServer'), true)) {
+        return array('error' => 'Недопустимый метод проверки');
+    }
+    $token = $probe_key === null ? tkg_vk_token() : $probe_key;
     if (!$token) { return array('error' => 'нет токена VK ID'); }
     $params['access_token'] = $token;
     $params['v'] = TKG_VK_API_V;
@@ -464,10 +467,10 @@ function tkg_vk_api($method, $params = array(), $use_post = true, $retried = fal
     // A definite VK rejection is safe to retry once. Never retry a lost wall.post response.
     if (!$retried && (int) ($data['error']['error_code'] ?? 0) === 6) {
         usleep(1100000);
-        return tkg_vk_api($method, $params, true, true);
+        return tkg_vk_api($method, $params, true, true, $probe_key);
     }
     /* Если токен протух (код 5) и есть refresh_token — обновляем и повторяем запрос один раз */
-    if (!$retried && isset($data['error']['error_code']) && (int) $data['error']['error_code'] === 5 && get_option('tkg_vk_refresh_token', '')) {
+    if ($probe_key === null && !$retried && isset($data['error']['error_code']) && (int) $data['error']['error_code'] === 5 && get_option('tkg_vk_refresh_token', '')) {
         $new_token = tkg_vk_token(true);
         if ($new_token && $new_token !== $token) {
             return tkg_vk_api($method, $params, true, true);

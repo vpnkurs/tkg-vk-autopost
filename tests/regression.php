@@ -67,6 +67,15 @@ function wp_remote_post($url, $args) {
     $method = basename($url);
     $p = $args['body'];
     $calls[] = $method;
+    if ($p['access_token'] === 'test-community-credential') {
+        if ($method === 'groups.getTokenPermissions') {
+            return !empty($GLOBALS['reject_group']) ? api_denial(5) : array('response' => array('mask'=>12,'permissions'=>array(array('name'=>'photos','setting'=>4),array('name'=>'wall','setting'=>0))));
+        }
+        if ($method === 'photos.getWallUploadServer' && $p['group_id'] === 73) {
+            return !empty($GLOBALS['deny_group']) ? api_denial(15) : array('response'=>array('upload_url'=>'https://example.invalid/signed'));
+        }
+        throw new RuntimeException('Unexpected community method');
+    }
     if ($p['access_token'] !== 'fixture-token' || str_contains($url, 'fixture-token')) {
         throw new RuntimeException('Unexpected token handling');
     }
@@ -120,7 +129,7 @@ foreach (array_slice($argv, 1) as $path) {
     check(!$err && getimagesizefromstring($data)['mime'] === 'image/jpeg', 'JPEG ' . basename(dirname($path)));
 }
 
-check(TKG_VK_VERSION === '1.0.15', 'release version');
+check(TKG_VK_VERSION === '1.0.16', 'release version');
 $mask = 0;
 $deny = 15;
 $r = tkg_vk_check_access();
@@ -195,3 +204,19 @@ tkg_vk_record(13, 'CHECK');
 check(str_contains($meta[13]['_tkg_vk_history'][0], '15/1133'), 'keep sanitized prior failure');
 for ($i = 0; $i < 15; $i++) { tkg_vk_record(10, 'CHECK'); }
 check(count($meta[10]['_tkg_vk_history']) === 10 && !preg_match('/fixture-token|private-key/', json_encode($meta)), 'bounded journal without secrets');
+$calls=array();
+$key='test-community-credential';
+$options['tkg_vk_refresh_token']='keep-refresh';
+check(!tkg_vk_probe_group('') && !$calls, 'reject empty key');
+check(isset(tkg_vk_api('wall.post',array(),true,false,$key)['error']) && !$calls,'read only probe');
+$reject_group=true;
+tkg_vk_probe_group($key);
+check($calls===array('groups.getTokenPermissions'),'invalid key never falls back to OAuth');
+$reject_group=false;
+$deny_group=true;
+$report=tkg_vk_probe_group($key);
+check(str_contains($report['upload'],'15') && str_contains($report['rights'],'photos=4, wall=0'),'independent photo denial');
+$deny_group=false;
+$report=tkg_vk_probe_group($key);
+check($report['upload']==='адрес загрузки получен','group upload probe');
+check(!preg_match('/test-community-credential|example.invalid/',json_encode($report)) && $options['tkg_vk_refresh_token']==='keep-refresh','no group secret or signed URL stored');
