@@ -2,18 +2,21 @@
 /**
  * Plugin Name: ТКГ — Автопостинг новостей во ВКонтакте
  * Description: При публикации записи постит на стену сообщества ВК заголовок, описание, рубрики-хэштеги, ссылку и обложку. Авторизация через VK ID (OAuth 2.1 + PKCE) с автоматическим продлением токена, защита от дублей, журнал, обновление с GitHub.
- * Version: 1.0.14
+ * Version: 1.0.15
  * Author: подготовлено для ТК «Грузовоз»
  * Update URI: https://github.com/vpnkurs/tkg-vk-autopost
  */
 
 if (!defined('ABSPATH')) { exit; }
 
-define('TKG_VK_VERSION', '1.0.14');
+define('TKG_VK_VERSION', '1.0.15');
 define('TKG_VK_API_V', '5.199');
 define('TKG_VK_GH_REPO', 'vpnkurs/tkg-vk-autopost');
 define('TKG_VK_ID_AUTH_URL', 'https://id.vk.com/authorize');
 define('TKG_VK_ID_TOKEN_URL', 'https://id.vk.com/oauth2/auth');
+
+require_once __DIR__ . '/includes/diagnostics.php';
+require_once __DIR__ . '/includes/delivery.php';
 
 function tkg_vk_post_types() { return array('post'); }
 
@@ -87,7 +90,7 @@ function tkg_vk_refresh_access_token() {
     delete_transient('tkg_vk_refresh_lock');
 
     if (is_wp_error($resp)) {
-        $err = $resp->get_error_message();
+        $err = 'Сервер VK ID не ответил на запрос обновления.';
         update_option('tkg_vk_last_auth_err', $err);
         return array('', 'HTTP refresh: ' . $err);
     }
@@ -97,7 +100,7 @@ function tkg_vk_refresh_access_token() {
     $data = json_decode($body, true);
 
     if (!is_array($data) || empty($data['access_token'])) {
-        $err = 'HTTP ' . $code . ': ' . (is_array($data) ? wp_json_encode($data, JSON_UNESCAPED_UNICODE) : substr((string) $body, 0, 300));
+        $err = 'HTTP ' . $code . '. VK ID не выдал токен при обновлении.';
         update_option('tkg_vk_last_auth_err', $err);
         return array('', 'VK ID refresh: ' . $err);
     }
@@ -112,6 +115,7 @@ function tkg_vk_refresh_access_token() {
         update_option('tkg_vk_user_id', (int) $data['user_id']);
     }
     delete_option('tkg_vk_last_auth_err');
+    tkg_vk_capture_grants($data, false);
 
     return array($data['access_token'], '');
 }
@@ -174,7 +178,7 @@ function tkg_vk_consume_oauth_code($code_in, $state_in, $device_id) {
     ));
 
     if (is_wp_error($resp)) {
-        update_option('tkg_vk_last_auth_err', $resp->get_error_message());
+        update_option('tkg_vk_last_auth_err', 'Сервер VK ID не ответил при обмене кода.');
         wp_safe_redirect(admin_url('options-general.php?page=tkg-vk&tkg_vk_msg=err'));
         exit;
     }
@@ -183,7 +187,7 @@ function tkg_vk_consume_oauth_code($code_in, $state_in, $device_id) {
     $data = json_decode($body, true);
 
     if (!is_array($data) || empty($data['access_token'])) {
-        $err = is_array($data) ? wp_json_encode($data, JSON_UNESCAPED_UNICODE) : substr((string) $body, 0, 300);
+        $err = 'HTTP ' . (int) wp_remote_retrieve_response_code($resp) . '. VK ID не выдал токен.';
         update_option('tkg_vk_last_auth_err', 'Обмен кода на токен: ' . $err);
         wp_safe_redirect(admin_url('options-general.php?page=tkg-vk&tkg_vk_msg=err'));
         exit;
@@ -193,6 +197,9 @@ function tkg_vk_consume_oauth_code($code_in, $state_in, $device_id) {
     if (!empty($data['refresh_token'])) {
         update_option('tkg_vk_refresh_token', $data['refresh_token']);
     }
+    if (empty($data['refresh_token'])) {
+        delete_option('tkg_vk_refresh_token');
+    }
     update_option('tkg_vk_device_id', $device_id);
     $expires_in = !empty($data['expires_in']) ? (int) $data['expires_in'] : 3600;
     update_option('tkg_vk_token_expires', time() + $expires_in);
@@ -201,6 +208,7 @@ function tkg_vk_consume_oauth_code($code_in, $state_in, $device_id) {
     }
     delete_option('tkg_vk_last_auth_err');
 
+    tkg_vk_capture_grants($data, true);
     wp_safe_redirect(admin_url('options-general.php?page=tkg-vk&tkg_vk_msg=connected'));
     exit;
 }
@@ -243,7 +251,7 @@ add_action('admin_init', function () {
     register_setting('tkg_vk_group', 'tkg_vk_group_id', array('type' => 'integer', 'sanitize_callback' => 'tkg_vk_sanitize_group_id', 'default' => 0));
     register_setting('tkg_vk_group', 'tkg_vk_scope', array('type' => 'string', 'sanitize_callback' => 'trim', 'default' => 'wall photos groups'));
     register_setting('tkg_vk_group', 'tkg_vk_redirect_uri', array('type' => 'string', 'sanitize_callback' => 'esc_url_raw', 'default' => ''));
-    register_setting('tkg_vk_group', 'tkg_vk_token', array('type' => 'string', 'sanitize_callback' => 'trim', 'default' => ''));
+    register_setting('tkg_vk_group', 'tkg_vk_token', array('type' => 'string', 'sanitize_callback' => 'tkg_vk_sanitize_token', 'default' => ''));
 
     if (!current_user_can('manage_options')) { return; }
 
@@ -306,6 +314,8 @@ add_action('admin_post_tkg_vk_disconnect', function () {
     delete_option('tkg_vk_token');
     delete_option('tkg_vk_refresh_token');
     delete_option('tkg_vk_device_id');
+    delete_option('tkg_vk_grants');
+    delete_option('tkg_vk_diagnostics');
     delete_option('tkg_vk_token_expires');
     delete_option('tkg_vk_user_id');
     delete_option('tkg_vk_last_auth_err');
@@ -322,14 +332,14 @@ function tkg_vk_settings_page() {
     $has_refresh = (bool) get_option('tkg_vk_refresh_token', '');
     $expires    = (int) get_option('tkg_vk_token_expires', 0);
     $vk_uid     = (int) get_option('tkg_vk_user_id', 0);
-    $last_err   = (string) get_option('tkg_vk_last_auth_err', '');
+    $last_err   = tkg_vk_safe_auth_notice((string) get_option('tkg_vk_last_auth_err', ''));
     $msg        = !empty($_GET['tkg_vk_msg']) ? sanitize_text_field(wp_unslash($_GET['tkg_vk_msg'])) : '';
     ?>
     <div class="wrap">
         <h1>ВК автопостинг (VK ID)</h1>
 
         <?php if ($msg === 'connected') : ?>
-            <div class="notice notice-success is-dismissible"><p>VK ID успешно подключён. Получены <code>access_token</code> и <code>refresh_token</code>.</p></div>
+            <div class="notice notice-success is-dismissible"><p>VK ID выдал токен. Проверьте права и доступ к загрузке фото ниже.</p></div>
         <?php elseif ($msg === 'refreshed') : ?>
             <div class="notice notice-success is-dismissible"><p>Токен VK ID успешно обновлён.</p></div>
         <?php elseif ($msg === 'disconnected') : ?>
@@ -369,7 +379,7 @@ function tkg_vk_settings_page() {
                     </td>
                 </tr>
                 <tr>
-                    <th scope="row"><label for="tkg_vk_scope">Права доступа (scope)</label></th>
+                    <th scope="row"><label for="tkg_vk_scope">Запрашиваемые права (scope)</label></th>
                     <td>
                         <input type="text" id="tkg_vk_scope" name="tkg_vk_scope" value="<?php echo esc_attr(tkg_vk_scope()); ?>" class="regular-text code" />
                         <p class="description">По умолчанию: <code>wall photos groups</code> (через пробел).</p>
@@ -381,8 +391,8 @@ function tkg_vk_settings_page() {
                         <?php if ($has_token_const) : ?>
                             <p><em>Токен задан в wp-config.php (<code>TKG_VK_TOKEN</code>).</em></p>
                         <?php endif; ?>
-                        <input type="password" id="tkg_vk_token" name="tkg_vk_token" value="<?php echo esc_attr(get_option('tkg_vk_token', '')); ?>" class="regular-text" autocomplete="off" />
-                        <p class="description">После нажатия «Подключить VK ID» ниже поле заполнится само, а <code>refresh_token</code> будет продлевать его автоматически.</p>
+                        <input type="password" id="tkg_vk_token" name="tkg_vk_token" value="" class="regular-text" autocomplete="off" <?php disabled($has_token_const); ?> />
+                        <p class="description">Для подключения используйте VK ID. Оставьте поле пустым, чтобы сохранить действующий ключ. Ввод другого ключа отключит прежнее автопродление.</p>
                     </td>
                 </tr>
             </table>
@@ -425,36 +435,42 @@ function tkg_vk_settings_page() {
         </p>
 
         <hr />
+        <?php tkg_vk_render_diagnostics(); ?>
+        <?php tkg_vk_render_deliveries(); ?>
+        <hr />
         <p>Версия плагина: <strong><?php echo esc_html(TKG_VK_VERSION); ?></strong>. <a href="<?php echo esc_url(admin_url('update-core.php?force-check=1')); ?>">Проверить обновление с GitHub</a></p>
     </div>
     <?php
 }
 
-function tkg_vk_api($method, $params = array(), $use_post = false, $retried = false) {
+// The third argument remains for callers from earlier releases. All methods use POST.
+function tkg_vk_api($method, $params = array(), $use_post = true, $retried = false) {
     $token = tkg_vk_token();
-    if (!$token) { return array('error' => 'нет токена (подключите VK ID в настройках плагина)'); }
-    $req_params = $params;
-    $req_params['access_token'] = $token;
-    $req_params['v'] = TKG_VK_API_V;
-    $url = 'https://api.vk.com/method/' . $method;
-    if ($use_post) {
-        $resp = wp_remote_post($url, array('timeout' => 30, 'body' => $req_params));
-    } else {
-        $resp = wp_remote_get(add_query_arg($req_params, $url), array('timeout' => 30));
-    }
-    if (is_wp_error($resp)) { return array('error' => $resp->get_error_message()); }
-    $code = wp_remote_retrieve_response_code($resp);
+    if (!$token) { return array('error' => 'нет токена VK ID'); }
+    $params['access_token'] = $token;
+    $params['v'] = TKG_VK_API_V;
+    // Keep credentials out of URLs, including on read-only requests.
+    $resp = wp_remote_post('https://api.vk.com/method/' . $method, array(
+        'timeout' => 20, 'redirection' => 0, 'body' => $params,
+    ));
+    if (is_wp_error($resp)) { return array('error' => 'нет ответа VK'); }
+    $code = (int) wp_remote_retrieve_response_code($resp);
     $body = wp_remote_retrieve_body($resp);
     $data = json_decode($body, true);
-    if (!is_array($data)) {
+    if ($code !== 200 || !is_array($data)) {
         return array('error' => 'пустой или не-JSON ответ HTTP ' . $code);
     }
 
+    // A definite VK rejection is safe to retry once. Never retry a lost wall.post response.
+    if (!$retried && (int) ($data['error']['error_code'] ?? 0) === 6) {
+        usleep(1100000);
+        return tkg_vk_api($method, $params, true, true);
+    }
     /* Если токен протух (код 5) и есть refresh_token — обновляем и повторяем запрос один раз */
     if (!$retried && isset($data['error']['error_code']) && (int) $data['error']['error_code'] === 5 && get_option('tkg_vk_refresh_token', '')) {
         $new_token = tkg_vk_token(true);
         if ($new_token && $new_token !== $token) {
-            return tkg_vk_api($method, $params, $use_post, true);
+            return tkg_vk_api($method, $params, true, true);
         }
     }
 
@@ -462,9 +478,26 @@ function tkg_vk_api($method, $params = array(), $use_post = false, $retried = fa
 }
 
 function tkg_vk_err_text($r) {
-    if (!isset($r['error'])) { return 'unknown'; }
-    if (is_array($r['error'])) { return wp_json_encode($r['error'], JSON_UNESCAPED_UNICODE); }
-    return (string) $r['error'];
+    $error = isset($r['error']) ? $r['error'] : null;
+    if (!is_array($error)) {
+        return is_string($error) && in_array($error, array('нет ответа VK', 'нет токена VK ID'), true)
+            ? $error : 'нет корректного ответа VK';
+    }
+    $code = (int) ($error['error_code'] ?? 0);
+    $sub = (int) ($error['error_subcode'] ?? 0);
+    $label = $sub ? "$code/$sub" : (string) $code;
+    $reasons = array(
+        5 => 'нужна повторная авторизация',
+        6 => 'слишком много запросов',
+        15 => 'доступ запрещён',
+        27 => 'для этого метода не подходит ключ сообщества',
+        28 => 'для этого метода не подходит сервисный ключ',
+        100 => 'проверьте параметры запроса',
+        214 => 'публикация на этой стене запрещена',
+    );
+    if ($sub === 1133) { return "VK $label — недостаточно прав для метода"; }
+    if ($sub === 1134) { return "VK $label — ограничение типа приложения"; }
+    return "VK $label — " . ($reasons[$code] ?? 'метод вернул ошибку');
 }
 
 function tkg_vk_group_id() {
@@ -533,7 +566,7 @@ function tkg_vk_jpeg_bytes($image) {
     if (!$data) { return array('', '', 'не прочитан файл обложки'); }
     $data = tkg_vk_to_jpeg($data);
     if (!$data) { return array('', '', 'не удалось конвертировать обложку в JPEG'); }
-    $fname = preg_replace('/\.[A-Za-z0-9]+$/', '', $fname) . '.jpg';
+    $fname = sanitize_file_name(pathinfo($fname, PATHINFO_FILENAME)) . '.jpg';
     return array($data, $fname, '');
 }
 
@@ -548,7 +581,7 @@ function tkg_vk_multipart($field, $fname, $data) {
 }
 
 function tkg_vk_post_file($upload_url, $field, $fname, $data) {
-    if (function_exists('curl_init') && class_exists('CURLFile')) {
+    if (function_exists('curl_init') && class_exists('CURLFile') && function_exists('wp_tempnam')) {
         $tmp = wp_tempnam($fname);
         if ($tmp && @file_put_contents($tmp, $data) !== false) {
             $ch = curl_init($upload_url);
@@ -602,7 +635,7 @@ function tkg_vk_upload_image($gid, $image) {
         return array('', 'upload: ' . tkg_vk_err_text($u));
     }
     if (empty($u['photo']) || $u['photo'] === '[]' || !isset($u['server'], $u['hash'])) {
-        return array('', 'ВК не принял файл обложки: ' . wp_json_encode($u, JSON_UNESCAPED_UNICODE));
+        return array('', 'VK не принял файл обложки');
     }
 
     $s = tkg_vk_api('photos.saveWallPhoto', array(
@@ -618,92 +651,6 @@ function tkg_vk_upload_image($gid, $image) {
     }
     return array('', 'photos.saveWallPhoto: ' . tkg_vk_err_text($s));
 }
-
-function tkg_vk_publish_post($post_id) {
-    $lines = array();
-    $write = function ($text) use ($post_id, &$lines) {
-        $lines[] = $text;
-        update_post_meta($post_id, '_tkg_vk_log', implode(' | ', $lines));
-        return implode(' | ', $lines);
-    };
-
-    try {
-        $posted = get_post_meta($post_id, '_tkg_vk_posted', true);
-        if ($posted) {
-            return $write('SKIP: уже опубликовано #' . $posted);
-        }
-
-        $post = get_post($post_id);
-        if (!$post || !in_array($post->post_type, tkg_vk_post_types(), true)) {
-            $type = $post ? $post->post_type : 'нет записи';
-            return $write('ERR: неподходящий тип записи (' . $type . ')');
-        }
-        if (!tkg_vk_token()) {
-            return $write('ERR: не задан токен ВК (подключите VK ID в настройках)');
-        }
-
-        $gid = tkg_vk_group_id();
-        if (!$gid) {
-            return $write('ERR: не задан ID сообщества (укажите в Настройки → ВК автопостинг)');
-        }
-
-        $title = html_entity_decode(get_the_title($post_id), ENT_QUOTES, 'UTF-8');
-        $url   = get_permalink($post_id);
-        $desc  = get_post_meta($post_id, '_seopress_titles_desc', true);
-        if (!$desc) {
-            $desc = has_excerpt($post_id) ? get_the_excerpt($post_id) : wp_trim_words(wp_strip_all_tags($post->post_content), 40, '…');
-        }
-        $tags = '';
-        $cats = wp_get_post_terms($post_id, 'category', array('fields' => 'names'));
-        if (!is_wp_error($cats)) {
-            foreach ($cats as $c) {
-                $tags .= ' #' . preg_replace('/\s+/u', '', $c);
-            }
-        }
-        $message = "🚚 " . $title . "\n\n" . $desc . "\n" . trim($tags) . "\n\n" . $url;
-
-        $thumb = get_post_thumbnail_id($post_id);
-        if (!$thumb) {
-            return $write('BLOCKED: основная обложка не назначена');
-        }
-
-        $image = get_attached_file($thumb);
-        if (!$image) {
-            $image = wp_get_attachment_url($thumb);
-        }
-        if (!$image) {
-            return $write('BLOCKED: файл основной обложки недоступен');
-        }
-
-        list($attachment, $photo_error) = tkg_vk_upload_image($gid, $image);
-        if (!$attachment) {
-            return $write('BLOCKED: не удалось загрузить фото: ' . $photo_error);
-        }
-
-        $params = array(
-            'owner_id'    => '-' . $gid,
-            'from_group'  => 1,
-            'message'     => $message,
-            'attachments' => $attachment,
-        );
-        $response = tkg_vk_api('wall.post', $params, true);
-        if (!empty($response['response']['post_id'])) {
-            $external_id = (int) $response['response']['post_id'];
-            update_post_meta($post_id, '_tkg_vk_posted', $external_id);
-            return $write('OK #' . $external_id . ' (с фото ' . $attachment . ') ' . gmdate('c'));
-        }
-
-        return $write('ERR: ' . tkg_vk_err_text($response));
-    } catch (Throwable $e) {
-        return $write('EX: ' . $e->getMessage());
-    }
-}
-
-add_action('transition_post_status', function ($new, $old, $post) {
-    if ($new === 'publish' && $old !== 'publish' && $post instanceof WP_Post) {
-        tkg_vk_publish_post($post->ID);
-    }
-}, 10, 3);
 
 function tkg_vk_gh_latest_release() {
     $force = is_admin() && !empty($_GET['force-check']);
@@ -758,7 +705,7 @@ function tkg_vk_inject_update($transient) {
     if (!is_object($transient)) { return $transient; }
     if (!isset($transient->response) || !is_array($transient->response)) { $transient->response = array(); }
     $file = plugin_basename(__FILE__);
-    $current = '0';
+    $current = TKG_VK_VERSION;
     if (isset($transient->checked[$file])) {
         $current = $transient->checked[$file];
     } elseif (function_exists('get_plugin_data')) {
