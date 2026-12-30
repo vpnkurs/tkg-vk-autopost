@@ -171,7 +171,7 @@ function tkg_vk_send_photo_post($post, $gid, $image) {
     return tkg_vk_record($id, $message);
 }
 
-function tkg_vk_process($id, $operation, $attempt = 0, $queued_gid = null) {
+function tkg_vk_process($id, $operation, $attempt = 0, $queued_gid = null, $event_wall = 0) {
     $post = get_post($id);
     if (!$post || $post->post_type !== 'post' || $post->post_status !== 'publish' || $post->post_password !== '') {
         return 'SKIP: запись недоступна для публикации';
@@ -197,7 +197,7 @@ function tkg_vk_process($id, $operation, $attempt = 0, $queued_gid = null) {
         if ($posted && $operation !== 'verify') { return "SKIP: уже опубликовано #$posted"; }
         if (!tkg_vk_token()) { return tkg_vk_record($id, 'ERR: нет токена VK ID'); }
         if ($operation === 'verify' || $operation === 'retry' || $pending) {
-            list($state, $message) = tkg_vk_lookup($post, $gid, $posted);
+            list($state, $message) = tkg_vk_lookup($post, $gid, $posted ?: $event_wall);
             if ($pending && $state !== 'found') { $message .= ' · повтор заблокирован до подтверждения'; }
             if ($operation === 'verify' || $state !== 'absent' || $pending) {
                 return tkg_vk_record($id, $message);

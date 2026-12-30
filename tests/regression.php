@@ -44,7 +44,7 @@ function wp_schedule_single_event($time, $name, $args, $errors) {
 function get_the_title($id) { return "Проверка отправки статьи $id"; }
 function get_permalink($id) { return "https://example.invalid/article-$id/"; }
 function wp_get_shortlink($id) { return "https://example.invalid/?p=$id"; }
-function home_url($path) { return 'https://example.invalid' . $path; }
+function home_url($path='') { return 'https://example.invalid' . $path; }
 function get_post_timestamp($post) { return time() - 300; }
 function wp_get_post_terms(...$args) { return array('Тест'); }
 function get_post_thumbnail_id($id) { return get_post_meta($id, '_thumbnail_id', true); }
@@ -129,7 +129,7 @@ foreach (array_slice($argv, 1) as $path) {
     check(!$err && getimagesizefromstring($data)['mime'] === 'image/jpeg', 'JPEG ' . basename(dirname($path)));
 }
 
-check(TKG_VK_VERSION === '1.0.16', 'release version');
+check(TKG_VK_VERSION === '1.0.17', 'release version');
 $mask = 0;
 $deny = 15;
 $r = tkg_vk_check_access();
@@ -220,3 +220,23 @@ $deny_group=false;
 $report=tkg_vk_probe_group($key);
 check($report['upload']==='адрес загрузки получен','group upload probe');
 check(!preg_match('/test-community-credential|example.invalid/',json_encode($report)) && $options['tkg_vk_refresh_token']==='keep-refresh','no group secret or signed URL stored');
+
+function url_to_postid($url) { return preg_match('~/article-(\d+)~',$url,$m) ? (int)$m[1] : 0; }
+$config=['gid'=>73,'secret'=>'fixture'];
+$body=['group_id'=>73,'secret'=>'fixture'];
+check(tkg_vk_event_allowed($body,$config,73),'valid event');
+check(!tkg_vk_event_allowed($body,$config,74),'wrong group');
+check(!tkg_vk_event_allowed(['group_id'=>73],$config,73),'missing secret');
+check(!tkg_vk_event_allowed(['secret'=>'bad']+$body,$config,73),'wrong secret');
+check(tkg_vk_event_article(['text'=>get_permalink(43)])===43,'event article');
+check(!tkg_vk_event_article(['text'=>get_permalink(43).' '.get_permalink(44)]),'ambiguous');
+check(!tkg_vk_event_article(['text'=>'https://other.invalid/article-43/']),'foreign');
+check(tkg_vk_event_article(['attachments'=>[['link'=>['url'=>get_permalink(45)]]]])===45,'link attachment');
+article(145);
+$readable=true;
+$wall['-73_712']=['id'=>712,'owner_id'=>-73,'text'=>get_permalink(145),'attachments'=>[['type'=>'photo','photo'=>['owner_id'=>-73,'id'=>77]]]];
+$before=call_count('wall.post');
+$actions['tkg_vk_read_event'](145,73,712,0);
+check(get_post_meta(145,'_tkg_vk_posted',true)===712,'read back callback post');
+$actions['tkg_vk_read_event'](145,73,712,0);
+check(call_count('wall.post')===$before,'callback never sends');
